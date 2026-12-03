@@ -1,5 +1,6 @@
 import Fs from 'fs';
 import Stream from 'stream';
+import { fileURLToPath } from 'url';
 import Sinon from 'sinon';
 import { use, expect, assert } from 'chai';
 import simonChai from 'sinon-chai';
@@ -650,7 +651,7 @@ describe('Sync', function () {
       const createReadStream = Sinon.spy(Fs, 'createReadStream');
       try {
         // Big enough that the FAIL arrives before the file was read to the end.
-        const file = new URL('../../package-lock.json', import.meta.url).pathname;
+        const file = fileURLToPath(new URL('../../package-lock.json', import.meta.url));
         const transfer = sync.pushFile(file, '/system/foo');
         const stream = createReadStream.firstCall.returnValue;
         transfer.on('error', () => undefined);
