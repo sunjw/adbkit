@@ -21,6 +21,8 @@ export { Features } from './src/Features';
 export { default as Forward } from './src/Forward';
 export { default as FramebufferMeta } from './src/FramebufferMeta';
 export { default as FramebufferStreamWithMeta } from './src/FramebufferStreamWithMeta';
+export { default as InstallOptions } from './src/InstallOptions';
+export { default as PairResult } from './src/PairResult';
 export { Properties } from './src/Properties';
 export { default as Reverse } from './src/Reverse';
 export { default as SocketOptions } from './src/SocketOptions';
@@ -29,6 +31,6 @@ export { default as StartServiceOptions, ExtraValue, ExtraObject, Extra } from '
 export { default as TrackerChangeSet } from './src/TrackerChangeSet';
 export { default as WithToString } from './src/WithToString';
 
-export { MonkeyClient, WaitOptions } from './src/adb/DeviceClient';
+export { MonkeyClient, ShellOptions, WaitOptions } from './src/adb/DeviceClient';
 
 export { KeyCodes } from './src/adb/keycode';

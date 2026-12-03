@@ -304,6 +304,49 @@ Disconnects from the given device, which should have been connected via `client.
 -   Returns: `Promise`
 -   Resolves with: `id` (see callback)
 
+#### client.pair(address, code)
+
+#### client.pair(host, port, code)
+
+Pairs the ADB server with a device for wireless debugging (Android 11 and newer). Same as `adb pair <host>:<port> <code>`. The ADB server does the pairing itself, so it must come from platform-tools 30 or newer; older servers reject the request.
+
+Pairing only exchanges keys. To use the device afterwards, call `client.connect()` with the device's IP address and its **connect** port, both shown on its Wireless debugging screen. The connect port is not the pairing port.
+
+-   **address** The IP address and pairing port from the "Pair device with pairing code" dialog, as `host:port`, or `[ipv6]:port` for an IPv6 address.
+-   **host** Instead of `address`: the device's IP address from that dialog, without the port. An IPv6 address may be in brackets or not.
+-   **port** With `host`: the pairing port from that dialog.
+-   **code** The six-digit pairing code from that dialog, as a `String` (it can start with `0`). It can't contain `:`.
+-   Returns: `Promise`
+-   Resolves with: an object with the following properties:
+    -   **address** The pairing address the server reports, `host:port`. It isn't a serial and can't be used with `client.getDevice()`.
+    -   **guid** The device's ADB GUID, if the server reported one.
+    -   **reply** The server's reply as is, such as `Successfully paired to 192.168.1.5:37000 [guid=adb-...]`.
+-   Rejects with a `Parser.FailError` holding the server's message if pairing fails, for example `Failed: Unable to start pairing client.` when nothing answers on the port, or `Failed: Wrong password or connection was dropped.` for a wrong code. A peer that doesn't answer at all can take about 10 seconds to fail.
+-   Rejects with a `TypeError`, without contacting the server, if the address, port or code is invalid, for example a code passed as a number, or a `host` that already includes the port.
+
+##### Example
+
+```typescript
+import { Adb } from '@devicefarmer/adbkit';
+
+const client = Adb.createClient();
+
+const test = async () => {
+    try {
+        // From the device's "Pair device with pairing code" dialog.
+        const { guid } = await client.pair('192.168.1.5:37123', '482915');
+        console.log(`Paired with ${guid}`);
+        // The IP address & port on the Wireless debugging screen itself.
+        const id = await client.connect('192.168.1.5', 41235);
+        const device = client.getDevice(id);
+        await device.waitForDevice();
+        console.log(`Connected to ${id}`);
+    } catch (err) {
+        console.error('Something went wrong:', err.stack);
+    }
+};
+```
+
 
 #### client.kill()
 
@@ -457,23 +500,24 @@ Attemps to retrieve the IP address of the device. Roughly analogous to `adb shel
 
 Retrieves the features of the device identified by the given serial number. This is analogous to `adb shell pm list features`. Useful for checking whether hardware features such as NFC are available (you'd check for `'android.hardware.nfc'`).
 
-**flags** Flags to pass to the `pm list packages` command to filter the list
-  ```
-  -d: filter to only show disabled packages
-  -e: filter to only show enabled packages
-  -s: filter to only show system packages
-  -3: filter to only show third party packages
-  ```
 -   **callback(err, features)** Optional. Use this or the returned `Promise`.
     -   **err** `null` when successful, `Error` otherwise.
     -   **features** An object of device features. Each key corresponds to a device feature, with the value being either `true` for a boolean feature, or the feature value as a string (e.g. `'0x20000'` for `reqGlEsVersion`).
 -   Returns: `Promise`
 -   Resolves with: `features` (see callback)
 
-#### device.getPackages()
+#### device.getPackages([flags])
 
-Retrieves the list of packages present on the device. This is analogous to `adb shell pm list packages`. If you just want to see if something's installed, consider using `client.isInstalled()` instead.
+Retrieves the list of packages present on the device. This is analogous to `adb shell pm list packages`. If you just want to see if something's installed, consider using `device.isInstalled()` instead.
 
+-   **flags** Optional. Flags to pass to the `pm list packages` command to filter the list
+    ```
+    -d: filter to only show disabled packages
+    -e: filter to only show enabled packages
+    -s: filter to only show system packages
+    -3: filter to only show third party packages
+    ```
+    The string is passed to the device shell as is, not escaped, so don't build it from untrusted input.
 -   **callback(err, packages)** Optional. Use this or the returned `Promise`.
     -   **err** `null` when successful, `Error` otherwise.
     -   **packages** An array of package names.
@@ -510,17 +554,23 @@ Gets the state of the device identified by the given serial number.
 -   Returns: `Promise`
 -   Resolves with: `state` (see callback)
 
-#### device.install(apk)
+#### device.install(apk[, options])
 
-Installs the APK on the device, replacing any previously installed version. This is roughly analogous to `adb install -r <apk>`.
+Installs the APK on the device. By default it replaces any previously installed version, roughly like `adb install -r <apk>`. With options, it's like `adb install` with more flags, for example `adb install -r -d -g <apk>`.
 
 Note that if the call seems to stall, you may have to accept a dialog on the phone first.
 
 -   **apk** When `String`, interpreted as a path to an APK file. When [`Stream`][node-stream], installs directly from the stream, which must be a valid APK.
--   **callback(err)** Optional. Use this or the returned `Promise`.
-    -   **err** `null` when successful, `Error` otherwise. It may have a `.code` property containing the error code reported by the device.
+-   **options** Optional. Flags for `pm install`. Without options, the command is `pm install -r <apk>`, as before. The following options are supported:
+    -   **reinstall** Passes `-r`, which replaces an installed version of the app and keeps its data. Defaults to `true`. Set it to `false` to leave `-r` out. Newer Android versions, such as Android 16, replace the app even without `-r`.
+    -   **allowDowngrade** Set to `true` to pass `-d`, which allows a lower version code than the installed one. Depending on the Android version and build, the device may only allow this for debuggable apps.
+    -   **grantPermissions** Set to `true` to pass `-g`, which grants all the runtime permissions in the app's manifest. Android 6.0 and newer.
+    -   **allowTestPackages** Set to `true` to pass `-t`, which allows an apk marked `android:testOnly`, such as one Android Studio builds for a run.
+    -   **args** An `Array` of more arguments for `pm install`, such as `['--user', '10']`. They come after the flags above. Each one is single-quoted, so the shell passes it on unchanged as one argument, spaces and special characters included.
 -   Returns: `Promise`
 -   Resolves with: `true`
+-   Rejects with an `Error` if the device refuses the APK. Its `.code` property holds the reason code the device reported, such as `INSTALL_FAILED_VERSION_DOWNGRADE`. Newer Android versions add a description after the code, as in `INSTALL_FAILED_VERSION_DOWNGRADE: Downgrade detected: ...`; `.code` leaves it out, and the error's message keeps it. If `pm` doesn't know a flag, as older Android versions don't know `-g` or `-t`, it prints a usage error instead, and the rejection has no `.code`.
+-   Rejects with a `TypeError`, before anything is sent, if `options` is an array or `args` isn't an array of strings.
 
 ##### Example - install an APK from a URL
 
@@ -546,17 +596,37 @@ const test = async () => {
 }
 ```
 
-#### device.installRemote(apk)
+##### Example - downgrade an app and grant its permissions
 
-Installs an APK file which must already be located on the device file system, and replaces any previously installed version. Useful if you've previously pushed the file to the device for some reason (perhaps to have direct access to `client.push()`'s transfer stats). This is roughly analogous to `adb shell pm install -r <apk>` followed by `adb shell rm -f <apk>`.
+```typescript
+import { Adb } from '@devicefarmer/adbkit';
+
+const client = Adb.createClient();
+
+const test = async () => {
+  const device = client.getDevice('<serial>');
+  try {
+    // Runs pm install -r -d -g on the device.
+    await device.install('app-older.apk', { allowDowngrade: true, grantPermissions: true });
+    console.log('Installed')
+  } catch (err) {
+    // Without allowDowngrade, err.code is INSTALL_FAILED_VERSION_DOWNGRADE.
+    console.error('Install failed:', err.code)
+  }
+}
+```
+
+#### device.installRemote(apk[, options])
+
+Installs an APK file which must already be located on the device file system. By default it replaces any previously installed version. Useful if you've previously pushed the file to the device for some reason (perhaps to have direct access to `device.push()`'s transfer stats). This is roughly analogous to `adb shell pm install -r <apk>` followed by `adb shell rm -f <apk>`.
 
 Note that if the call seems to stall, you may have to accept a dialog on the phone first.
 
 -   **apk** The path to the APK file on the device. The file will be removed when the command completes.
--   **callback(err)** Optional. Use this or the returned `Promise`.
-    -   **err** `null` when successful, `Error` otherwise.
+-   **options** Optional. The same flags as for `device.install()`.
 -   Returns: `Promise`
 -   Resolves with: `true`
+-   Rejects with an `Error` if the device refuses the APK, as for `device.install()`.
 
 #### device.isInstalled(pkg)
 
@@ -584,9 +654,9 @@ Lists forwarded connections on the device. This is analogous to `adb forward --l
 
 #### device.listReverses()
 
-Lists forwarded connections on the device. This is analogous to `adb reverse --list`.
+Lists reversed connections on the device. This is analogous to `adb reverse --list`.
 
--   **callback(err, forwards)** Optional. Use this or the returned `Promise`.
+-   **callback(err, reverses)** Optional. Use this or the returned `Promise`.
 
     -   **err** `null` when successful, `Error` otherwise.
     -   **reverses** An array of reverse objects with the following properties:
@@ -715,7 +785,7 @@ A convenience shortcut for `sync.readdir()`, mainly for one-off use cases. The c
 
 #### device.reboot([target])
 
-Reboots the device. Similar to `adb reboot [target]`. Note that the method resolves when ADB reports that the device has been rebooted (i.e. the reboot command was successful), not when the device becomes available again.
+Reboots the device. Similar to `adb reboot [target]`. The method resolves when adbd closes the connection, which it does as the device goes down, not when the device becomes available again.
 
 -   **target** Optional. What to reboot into, for example `'bootloader'`, `'recovery'`, `'sideload'` or `'fastboot'`. It's passed to the device as is (`reboot:<target>`), so what each target does depends on the device. Omit it for a normal reboot. If the device refuses the target, adbd keeps the connection open and the promise doesn't settle, just like `adb reboot <target>` doesn't return. On an Android emulator, for example, `'bootloader'` simply reboots back into Android, while `'recovery'` doesn't reboot at all, because the emulator has no `/misc` partition.
 -   Returns: `Promise`
@@ -773,11 +843,11 @@ Puts the device into root mode which may be needed by certain shell commands. A 
 
 #### device.screencap()
 
-Takes a screenshot in PNG format using the built-in `screencap` utility. This is analogous to `adb shell screencap -p`. Sadly, the utility is not available on most Android `<=2.3` devices, but a silent fallback to the `client.framebuffer()` command in PNG mode is attempted, so you should have its dependencies installed just in case.
+Takes a screenshot in PNG format using the built-in `screencap` utility. This is analogous to `adb shell screencap -p`. Sadly, the utility is not available on most Android `<=2.3` devices, but a silent fallback to the `device.framebuffer()` command in PNG mode is attempted, so you should have its dependencies installed just in case.
 
 Generating the PNG on the device naturally requires considerably more processing time on that side. However, as the data transferred over USB easily decreases by ~95%, and no conversion being required on the host, this method is usually several times faster than using the framebuffer. Naturally, this benefit does not apply if we're forced to fall back to the framebuffer.
 
-For convenience purposes, if the screencap command fails (e.g. because it doesn't exist on older Androids), we fall back to `client.framebuffer(serial, 'png')`, which is slower and has additional installation requirements.
+For convenience purposes, if the screencap command fails (e.g. because it doesn't exist on older Androids), we fall back to `device.framebuffer('png')`, which is slower and has additional installation requirements.
 
 -   **callback(err, screencap)** Optional. Use this or the returned `Promise`.
     -   **err** `null` when successful, `Error` otherwise.
@@ -785,16 +855,15 @@ For convenience purposes, if the screencap command fails (e.g. because it doesn'
 -   Returns: `Promise`
 -   Resolves with: `screencap` (see callback)
 
-#### device.shell(command)
+#### device.shell(command[, options])
 
 Runs a shell command on the device. Note that you'll be limited to the permissions of the `shell` user, which ADB uses.
 
 -   **command** The shell command to execute. When `String`, the command is run as-is. When `Array`, the elements will be rudimentarily escaped (for convenience, not security) and joined to form a command.
--   **callback(err, conn)** Optional. Use this or the returned `Promise`.
-    -   **err** `null` when successful, `Error` otherwise.
-    -   **conn** A readable stream (`Socket` actually) containing the progressive `stdout` of the command. Use with `adb.util.readAll` to get a readable String from it.
+-   **options** Optional. The following options are supported:
+    -   **signal** An [`AbortSignal`][node-abortsignal] that aborts the command, for example to give up on one that got stuck. Before the promise resolves, it rejects with `signal.reason` and the connection is closed; an already aborted signal rejects without connecting. After the promise resolves, the abort destroys `conn` with `signal.reason`: it emits `'error'`, then `'close'`, and closing the connection stops the command on the device. For a timeout, pass `AbortSignal.timeout(ms)`, which aborts with a `TimeoutError`.
 -   Returns: `Promise`
--   Resolves with: `conn` (see callback)
+-   Resolves with: `conn` A readable stream (`Socket` actually) containing the progressive `stdout` of the command. Use with `adb.util.readAll` to get a readable String from it. Read it to the end or destroy it, even when you don't need the output (e.g. for `input tap`): until then its socket stays open, and with a `signal`, so does the abort listener on the signal. This was already true of the socket before `signal` existed.
 
 ##### Example
 
@@ -861,6 +930,28 @@ const test = async () => {
 };
 ```
 
+* Give up on a command that doesn't finish in time
+```typescript
+import { Adb } from '@devicefarmer/adbkit';
+
+const client = Adb.createClient();
+const test = async (serial: string) => {
+    try {
+        // Aborts after 10 seconds, whether the command has started yet or not.
+        const signal = AbortSignal.timeout(10000);
+        const conn = await client.getDevice(serial).shell('sleep 60; echo done', { signal });
+        const output = await Adb.util.readAll(conn);
+        console.log(output.toString());
+    } catch (err) {
+        if (err instanceof Error && err.name === 'TimeoutError') {
+            console.error('Gave up; the command on the device has been stopped');
+        } else {
+            console.error('Something went wrong:', err);
+        }
+    }
+};
+```
+
 
 #### device.startActivity(options)
 
@@ -892,7 +983,7 @@ Starts the configured activity on the device. Roughly analogous to `adb shell am
 Starts the configured service on the device. Roughly analogous to `adb shell am startservice <options>`.
 
 -   **options** The service configuration. The following options are available:
-    -   **user** The user to run as. Defaults to `0`. If the option is unsupported by the device, an attempt will be made to run the same command again without the user option.
+    -   **user** The user to run as. Defaults to `0`. Set it to `null` to leave `--user` out. If the option is unsupported by the device, an attempt will be made to run the same command again without the user option.
     -   **action** See `client.startActivity()` for details.
     -   **data** See `client.startActivity()` for details.
     -   **mimeType** See `client.startActivity()` for details.
@@ -914,7 +1005,7 @@ A convenience shortcut for `sync.stat()`, mainly for one-off use cases. The conn
 
 #### device.syncService()
 
-Establishes a new Sync connection that can be used to push and pull files. This method provides the most freedom and the best performance for repeated use, but can be a bit cumbersome to use. For simple use cases, consider using `client.stat()`, `client.push()` and `client.pull()`.
+Establishes a new Sync connection that can be used to push and pull files. This method provides the most freedom and the best performance for repeated use, but can be a bit cumbersome to use. For simple use cases, consider using `device.stat()`, `device.push()` and `device.pull()`.
 
 -   **callback(err, sync)** Optional. Use this or the returned `Promise`.
     -   **err** `null` when successful, `Error` otherwise.
@@ -1146,6 +1237,7 @@ Cancellation, which used to rely on Bluebird, is now explicit:
 -   `tracker.end()` (from `client.trackDevices()` and `device.trackJdwp()`) stops tracking and closes the connection, also when called from an event listener. The JDWP tracker now also emits `end`, and it keeps reporting pid changes instead of only the first list.
 -   `pushTransfer.cancel()` and `pullTransfer.cancel()` stop the transfer and close the sync connection, as documented. A cancelled pull transfer ends, so pipes from it finish. Cancelling a transfer that has already finished does nothing.
 -   `device.waitBootComplete()` and `device.waitForDevice()` take an `AbortSignal`, for example `device.waitBootComplete({ signal: AbortSignal.timeout(60000) })`. An abort rejects right away, even while connecting.
+-   `device.shell()` takes one too, as `device.shell(command, { signal })`. Besides rejecting a pending call, an abort destroys the output stream once the command runs, which stops the command on the device.
 -   The internal `Parser`'s reads take an optional `AbortSignal`, which cancels just that read (it rejects with `signal.reason`). `parser.cancel()` gives up the whole parser: its pending and future reads reject with `Parser.CancellationError`.
 
 The methods that still accept a Node-style callback (`sync.stat()`, `sync.sta2()`, `sync.readdir()`, `adb.util.readAll()` and `adb.util.parsePublicKey()`) keep doing so.

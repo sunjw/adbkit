@@ -445,7 +445,7 @@ export default class Sync extends EventEmitter {
       });
   }
 
-  private _sendCommandWithLength(cmd: string, length: number): boolean {
+  private _sendCommandWithLength(cmd: string, length: number): Connection {
     if (cmd !== Protocol.DATA) {
       debug(cmd);
     }
@@ -455,7 +455,7 @@ export default class Sync extends EventEmitter {
     return this.connection.write(payload);
   }
 
-  private _sendCommandWithArg(cmd: string, arg: string): boolean {
+  private _sendCommandWithArg(cmd: string, arg: string): Connection {
     debug(`${cmd} ${arg}`);
     const arglen = Buffer.byteLength(arg, 'utf-8');
     const payload = Buffer.alloc(cmd.length + 4 + arglen);

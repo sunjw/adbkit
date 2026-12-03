@@ -52,6 +52,7 @@ import Forward from '../Forward';
 import Reverse from '../Reverse';
 import StartActivityOptions from '../StartActivityOptions';
 import StartServiceOptions from '../StartServiceOptions';
+import InstallOptions from '../InstallOptions';
 import { Duplex, Readable } from 'stream';
 import { setTimeout as delay } from 'timers/promises';
 import Stats from './sync/stats';
@@ -85,11 +86,25 @@ export interface WaitOptions {
   signal?: AbortSignal;
 }
 
+export interface ShellOptions {
+  /**
+   * Aborts the command. Before `shell()` resolves, the returned promise
+   * rejects with `signal.reason` and the connection is closed. Afterwards,
+   * the output stream is destroyed with `signal.reason`: it emits `'error'`
+   * and then `'close'`, and closing the connection stops the command on the
+   * device. An already aborted signal rejects without connecting.
+   */
+  signal?: AbortSignal;
+}
+
 /**
  * Connects, then runs `run` on the connection until it settles or `signal`
  * aborts. An abort rejects with `signal.reason` right away, even while
  * connecting or while the socket is stalled; the connection, which belongs
- * to this call alone, is then torn down in the background.
+ * to this call alone, is then destroyed in the background. `connect` should
+ * only open the socket: anything that talks to the server, such as selecting
+ * the device's transport, belongs in `run`, so that an abort can close the
+ * socket while it waits for the answer.
  */
 function abortable<T>(
   signal: AbortSignal | undefined,
@@ -105,10 +120,10 @@ function abortable<T>(
   return new Promise<T>((resolve, reject) => {
     let conn: Connection | undefined;
     const teardown = (c: Connection) => {
-      // Gives up the whole connection: its pending read is released even if
-      // the remote never answers or closes.
+      // Gives up the whole connection: its pending read is released and the
+      // socket closed even if the remote never answers or closes its side.
       c.parser.cancel();
-      c.end();
+      c.destroy();
     };
     const onAbort = () => {
       reject(signal.reason);
@@ -140,6 +155,40 @@ function abortable<T>(
         },
       );
   });
+}
+
+/**
+ * Keeps `signal` in charge of a stream that outlives the call that opened
+ * it: an abort destroys the stream with `signal.reason`. The listener goes
+ * away as soon as the stream ends or closes, so a long-lived signal
+ * doesn't collect one per call. A stream nobody reads to the end or destroys
+ * keeps it, like it keeps its socket.
+ */
+function destroyOnAbort(signal: AbortSignal, stream: Duplex): void {
+  const onAbort = () => {
+    // The error is the caller's own doing, so don't let it reach the
+    // Client's 'error' event, which the Connection forwards socket errors to
+    // when nobody else listens. Readers listening on the stream still get it.
+    stream.on('error', () => undefined);
+    stream.destroy(signal.reason);
+  };
+  if (signal.aborted) {
+    onAbort();
+    return;
+  }
+  signal.addEventListener('abort', onAbort, { once: true });
+  // Not 'finish': that only means the caller ended its side, and the command
+  // can still run and send output, so the signal must still be able to stop it.
+  const events = ['end', 'close'];
+  const release = () => {
+    signal.removeEventListener('abort', onAbort);
+    for (const event of events) {
+      stream.removeListener(event, release);
+    }
+  };
+  for (const event of events) {
+    stream.once(event, release);
+  }
 }
 
 export default class DeviceClient {
@@ -186,13 +235,7 @@ export default class DeviceClient {
 
   /**
    * Retrieves the features of the device identified by the given serial number. This is analogous to `adb shell pm list features`. Useful for checking whether hardware features such as NFC are available (you'd check for `'android.hardware.nfc'`).
-   * @param [flags] Flags to pass to the `pm list packages` command to filter the list
-   * ```
-   * -d: filter to only show disabled packages
-   * -e: filter to only show enabled packages
-   * -s: filter to only show system packages
-   * -3: filter to only show third party packages
-   * ```
+   *
    * @returns An object of device features. Each key corresponds to a device feature, with the value being either `true` for a boolean feature, or the feature value as a string (e.g. `'0x20000'` for `reqGlEsVersion`).
    */
   public getFeatures(): Promise<Features> {
@@ -200,10 +243,17 @@ export default class DeviceClient {
   }
 
   /**
-   * Retrieves the list of packages present on the device. This is analogous to `adb shell pm list packages`. If you just want to see if something's installed, consider using `client.isInstalled()` instead.
+   * Retrieves the list of packages present on the device. This is analogous to `adb shell pm list packages`. If you just want to see if something's installed, consider using `device.isInstalled()` instead.
    *
-   * @param flags TODO
-   * @returns An object of device features. Each key corresponds to a device feature, with the value being either `true` for a boolean feature, or the feature value as a string (e.g. `'0x20000'` for `reqGlEsVersion`)
+   * @param [flags] Flags to pass to the `pm list packages` command to filter the list
+   * ```
+   * -d: filter to only show disabled packages
+   * -e: filter to only show enabled packages
+   * -s: filter to only show system packages
+   * -3: filter to only show third party packages
+   * ```
+   * The string is passed to the device shell as is, not escaped, so don't build it from untrusted input.
+   * @returns An array of package names.
    */
   public getPackages(flags?: string): Promise<string[]> {
     return this.transport().then((transport) => new GetPackagesCommand(transport).execute(flags));
@@ -316,7 +366,7 @@ export default class DeviceClient {
     return this.transport().then((transport) => new ReverseCommand(transport).execute(remote, local));
   }
   /**
-   * Lists forwarded connections on the device. This is analogous to `adb reverse --list`.
+   * Lists reversed connections on the device. This is analogous to `adb reverse --list`.
    *
    * @returns An array of Reverse objects with the following properties:
    *  -   **remote** The remote endpoint on the device. Same format as `client.reverse()`'s `remote` argument.
@@ -337,7 +387,14 @@ export default class DeviceClient {
    * return a new connextion to the current Host devices
    */
   public transport(): Promise<Connection> {
-    return this.connection().then((conn) => new HostTransportCommand(conn).execute(this.serial).then(() => conn));
+    return this.connection().then((conn) => this.selectTransport(conn).then(() => conn));
+  }
+
+  /**
+   * Switches a fresh connection to this device's transport.
+   */
+  private selectTransport(conn: Connection): Promise<boolean> {
+    return new HostTransportCommand(conn).execute(this.serial);
   }
 
   /**
@@ -345,17 +402,32 @@ export default class DeviceClient {
    *
    * @param command The shell command to execute. When `String`, the command is run as-is. When `Array`, the elements will be rudimentarily escaped (for convenience, not security) and joined to form a command.
    *
-   * @returns A readable stream (`Socket` actually) containing the progressive `stdout` of the command. Use with `adb.util.readAll` to get a readable String from it.
+   * @param options Optional. `signal` aborts the command, e.g. `{ signal: AbortSignal.timeout(10000) }`. Before the promise resolves, it rejects with `signal.reason` and the connection is closed. After it resolves, the stream is destroyed with `signal.reason` (it emits `'error'`, then `'close'`), which also stops the command on the device.
+   *
+   * @returns A readable stream (`Socket` actually) containing the progressive `stdout` of the command. Use with `adb.util.readAll` to get a readable String from it. Read it to the end or destroy it, even when you don't need the output: until then its socket stays open (and, with a `signal`, so does the abort listener on the signal).
    */
-  public shell(command: string | ArrayLike<WithToString>): Promise<Duplex> {
-    return this.transport().then((transport) => new ShellCommand(transport).execute(command));
+  public shell(command: string | ArrayLike<WithToString>, options: ShellOptions = {}): Promise<Duplex> {
+    const signal = options?.signal;
+    return abortable(
+      signal,
+      () => this.connection(),
+      (conn) =>
+        this.selectTransport(conn)
+          .then(() => new ShellCommand(conn).execute(command))
+          .then((stream) => {
+            if (signal) {
+              destroyOnAbort(signal, stream);
+            }
+            return stream;
+          }),
+    );
   }
 
   /**
-   * Puts the device into root mode which may be needed by certain shell commands. A remount is generally required after a successful root call. **Note that this will only work if your device supports this feature. Production devices almost never do.**
+   * Restarts the device, or boots it into another mode such as the bootloader or recovery, like `adb reboot [target]`. The promise resolves when adbd closes the connection, which it does as the device goes down, not once the device is back online.
    *
    * @param target Optional. What to reboot into, as in `adb reboot <target>`: for example `'bootloader'`, `'recovery'`, `'sideload'` or `'fastboot'`. Passed to adbd as is, so what each target does depends on the device. Omit it for a normal reboot. If the device refuses the target (an emulator refuses `'recovery'`), adbd keeps the connection open and the returned promise doesn't settle, like `adb reboot <target>`.
-   * @return true
+   * @returns true
    */
   public reboot(target?: string): Promise<boolean> {
     return this.transport().then((transport) => new RebootCommand(transport).execute(target));
@@ -413,11 +485,11 @@ export default class DeviceClient {
   }
 
   /**
-   * Takes a screenshot in PNG format using the built-in `screencap` utility. This is analogous to `adb shell screencap -p`. Sadly, the utility is not available on most Android `<=2.3` devices, but a silent fallback to the `client.framebuffer()` command in PNG mode is attempted, so you should have its dependencies installed just in case.
+   * Takes a screenshot in PNG format using the built-in `screencap` utility. This is analogous to `adb shell screencap -p`. Sadly, the utility is not available on most Android `<=2.3` devices, but a silent fallback to the `device.framebuffer()` command in PNG mode is attempted, so you should have its dependencies installed just in case.
    *
    * Generating the PNG on the device naturally requires considerably more processing time on that side. However, as the data transferred over USB easily decreases by ~95%, and no conversion being required on the host, this method is usually several times faster than using the framebuffer. Naturally, this benefit does not apply if we're forced to fall back to the framebuffer.
    *
-   * For convenience purposes, if the screencap command fails (e.g. because it doesn't exist on older Androids), we fall back to `client.framebuffer(serial, 'png')`, which is slower and has additional installation requirements.
+   * For convenience purposes, if the screencap command fails (e.g. because it doesn't exist on older Androids), we fall back to `device.framebuffer('png')`, which is slower and has additional installation requirements.
    *
    * @return The PNG stream.
    */
@@ -543,14 +615,15 @@ export default class DeviceClient {
   }
 
   /**
-   * Installs the APK on the device, replacing any previously installed version. This is roughly analogous to `adb install -r <apk>`.
+   * Installs the APK on the device. By default it replaces any previously installed version, roughly like `adb install -r <apk>`, and with options to `adb install` with other flags, such as `adb install -r -d -g <apk>`.
    *
    * Note that if the call seems to stall, you may have to accept a dialog on the phone first.
    *
    * @param apk When `String`, interpreted as a path to an APK file. When [`Stream`][node-stream], installs directly from the stream, which must be a valid APK.
-   * @returns true
+   * @param options Optional. Flags for `pm install`: `allowDowngrade` (`-d`), `grantPermissions` (`-g`), `allowTestPackages` (`-t`), `reinstall: false` to leave out `-r`, and `args` for anything else. See `InstallOptions`.
+   * @returns true. If the device refuses the apk, rejects with an `Error` whose `code` is the reason the device gave. It starts with the reason code, such as `INSTALL_FAILED_VERSION_DOWNGRADE`, which newer Android versions follow with a description. If `pm` doesn't know a flag, as on older Android versions, the error has no `code`. Rejects with a `TypeError` if `options` is an array or `args` isn't an array of strings.
    */
-  public install(apk: string | Readable): Promise<boolean> {
+  public install(apk: string | Readable, options?: InstallOptions): Promise<boolean> {
     const temp = Sync.temp(typeof apk === 'string' ? apk : '_stream.apk');
     return this.push(apk, temp).then((transfer) => {
       let endListener: () => void;
@@ -558,7 +631,7 @@ export default class DeviceClient {
       return new Promise<boolean>((resolve, reject) => {
         errorListener = (err: Error) => reject(err);
         endListener = () =>
-          this.installRemote(temp)
+          this.installRemote(temp, options)
             .then((value: boolean) => resolve(value))
             .catch(reject);
         transfer.on('error', errorListener);
@@ -571,17 +644,18 @@ export default class DeviceClient {
   }
 
   /**
-   * Installs an APK file which must already be located on the device file system, and replaces any previously installed version. Useful if you've previously pushed the file to the device for some reason (perhaps to have direct access to `client.push()`'s transfer stats). This is roughly analogous to `adb shell pm install -r <apk>` followed by `adb shell rm -f <apk>`.
+   * Installs an APK file which must already be located on the device file system. By default it replaces any previously installed version. Useful if you've previously pushed the file to the device for some reason (perhaps to have direct access to `device.push()`'s transfer stats). This is roughly analogous to `adb shell pm install -r <apk>` followed by `adb shell rm -f <apk>`.
    *
    * Note that if the call seems to stall, you may have to accept a dialog on the phone first.
    *
    * @param apk The path to the APK file on the device. The file will be removed when the command completes.
-   * @returns true
+   * @param options Optional. Flags for `pm install`, as for `install()`. See `InstallOptions`.
+   * @returns true. If the device refuses the apk, rejects with an `Error` whose `code` is the reason the device gave. It starts with the reason code, such as `INSTALL_FAILED_VERSION_DOWNGRADE`, which newer Android versions follow with a description. If `pm` doesn't know a flag, as on older Android versions, the error has no `code`. Rejects with a `TypeError` if `options` is an array or `args` isn't an array of strings.
    */
-  public installRemote(apk: string): Promise<boolean> {
+  public installRemote(apk: string, options?: InstallOptions): Promise<boolean> {
     return this.transport().then((transport) => {
       return new InstallCommand(transport)
-        .execute(apk)
+        .execute(apk, options)
         .finally(() => {
           return this.shell(['rm', '-f', apk]).then((stream) => new Parser(stream).readAll());
         })
@@ -629,7 +703,7 @@ export default class DeviceClient {
 
   /**
    * Starts the configured service on the device. Roughly analogous to `adb shell am startservice <options>`.
-   * @param options The activity configuration.
+   * @param options The service configuration.
    */
   public startService(options: StartServiceOptions): Promise<boolean> {
     return this.transport()
@@ -643,13 +717,15 @@ export default class DeviceClient {
         if (!NoUserOptionError(err)) {
           throw err;
         }
-        options.user = undefined;
+        // null, not undefined: undefined would make the retry add --user 0
+        // again and loop forever.
+        options.user = null;
         return this.startService(options);
       });
   }
 
   /**
-   * Establishes a new Sync connection that can be used to push and pull files. This method provides the most freedom and the best performance for repeated use, but can be a bit cumbersome to use. For simple use cases, consider using `client.stat()`, `client.push()` and `client.pull()`.
+   * Establishes a new Sync connection that can be used to push and pull files. This method provides the most freedom and the best performance for repeated use, but can be a bit cumbersome to use. For simple use cases, consider using `device.stat()`, `device.push()` and `device.pull()`.
    *
    * @returns The Sync client. See below for details. Call `sync.end()` when done.
    */
@@ -732,9 +808,9 @@ export default class DeviceClient {
    */
   public waitBootComplete(options: WaitOptions = {}): Promise<boolean> {
     return abortable(
-      options.signal,
-      () => this.transport(),
-      (transport) => new WaitBootCompleteCommand(transport).execute(),
+      options?.signal,
+      () => this.connection(),
+      (conn) => this.selectTransport(conn).then(() => new WaitBootCompleteCommand(conn).execute()),
     );
   }
 
@@ -746,7 +822,7 @@ export default class DeviceClient {
    */
   public waitForDevice(options: WaitOptions = {}): Promise<string> {
     return abortable(
-      options.signal,
+      options?.signal,
       () => this.connection(),
       (conn) => new WaitForDeviceCommand(conn).execute(this.serial),
     );
