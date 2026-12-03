@@ -1,5 +1,6 @@
 /node_modules/
 /temp/
+/working/
 /index.js
 /index.d.ts
 /*.tgz
