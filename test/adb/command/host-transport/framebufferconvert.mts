@@ -2,13 +2,17 @@ import net from 'net';
 import type { AddressInfo, Socket } from 'net';
 import type { Duplex } from 'stream';
 import { once } from 'events';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
+import { createRequire } from 'module';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { expect } from 'chai';
+import Sinon from 'sinon';
 import ClientModule from '../../../../dist/src/adb/client.js';
 
 const Client = ClientModule.default;
+const isWin = process.platform === 'win32';
+const childProcess = createRequire(import.meta.url)('child_process') as typeof import('child_process');
 
 // A real socket and a real child process, as this is about how they end.
 describe('FrameBufferCommand conversion', function () {
@@ -28,18 +32,40 @@ describe('FrameBufferCommand conversion', function () {
   let socket: Socket;
   let client: InstanceType<typeof Client>;
   let reply: Buffer;
+  let spawnStub: Sinon.SinonStub | undefined;
 
   // Stands in for GraphicsMagick
-  const setGm = (script: string) => {
-    writeFileSync(join(dir, 'gm'), `#!/bin/sh\n${script}\n`);
-    chmodSync(join(dir, 'gm'), 0o755);
+  const setGm = (shScript: string, nodeScript: string) => {
+    if (isWin) {
+      writeFileSync(join(dir, 'gm.mjs'), nodeScript);
+    } else {
+      writeFileSync(join(dir, 'gm'), `#!/bin/sh\n${shScript}\n`);
+      chmodSync(join(dir, 'gm'), 0o755);
+    }
   };
 
   beforeEach(async function () {
     dir = mkdtempSync(join(tmpdir(), 'adbkit-'));
     path = process.env.PATH;
     process.env.PATH = dir + delimiter + path;
-    setGm(`echo "$*" > '${dir}/args'; exec cat`);
+    if (isWin) {
+      const realSpawn = childProcess.spawn;
+      spawnStub = Sinon.stub(childProcess, 'spawn').callsFake(((
+        command: string,
+        args?: readonly string[],
+        options?: import('child_process').SpawnOptions,
+      ) => {
+        const gmScript = join(dir, 'gm.mjs');
+        if (command === 'gm' && existsSync(gmScript)) {
+          return realSpawn(process.execPath, [gmScript, ...(args ?? [])], options);
+        }
+        return realSpawn(command, args as string[], options);
+      }) as typeof childProcess.spawn);
+    }
+    setGm(
+      `echo "$*" > '${dir}/args'; exec cat`,
+      `import { writeFileSync } from 'fs';\nwriteFileSync(${JSON.stringify(join(dir, 'args'))}, process.argv.slice(2).join(' '));\nprocess.stdin.pipe(process.stdout);\n`,
+    );
     reply = Buffer.concat([header(1, 32, 16, 2, 2, ...RGBA), pixels]);
     server = net.createServer((conn) => {
       socket = conn;
@@ -56,6 +82,8 @@ describe('FrameBufferCommand conversion', function () {
     client = new Client({ port: (server.address() as AddressInfo).port });
   });
   afterEach(function () {
+    spawnStub?.restore();
+    spawnStub = undefined;
     process.env.PATH = path;
     rmSync(dir, { recursive: true });
     socket.destroy();
@@ -96,7 +124,7 @@ describe('FrameBufferCommand conversion', function () {
     });
   }
   it('should reject and close the connection when gm is missing', async function () {
-    rmSync(join(dir, 'gm'));
+    rmSync(join(dir, isWin ? 'gm.mjs' : 'gm'));
     process.env.PATH = dir;
     const err = await framebuffer('png').then(
       () => undefined,
@@ -107,7 +135,10 @@ describe('FrameBufferCommand conversion', function () {
     expect(socket.closed).to.equal(true);
   });
   it("should emit 'error' and no 'end' when gm fails", async function () {
-    setGm('cat; echo "bad image" >&2; exit 3');
+    setGm(
+      'cat; echo "bad image" >&2; exit 3',
+      `process.stdin.on('end', () => { process.stderr.write('bad image\\n'); process.exit(3); });\nprocess.stdin.pipe(process.stdout);\n`,
+    );
     const stream = await framebuffer('png');
     const events: string[] = [];
     stream.on('error', (err) => events.push(err.message));
@@ -119,7 +150,10 @@ describe('FrameBufferCommand conversion', function () {
     expect(events).to.eql(['gm failed with exit code 3: bad image', 'close']);
   });
   it("should only warn when gm fails and the stream has no 'error' listener", async function () {
-    setGm('cat >/dev/null; echo "bad image" >&2; exit 3');
+    setGm(
+      'cat >/dev/null; echo "bad image" >&2; exit 3',
+      `process.stdin.on('end', () => { process.stderr.write('bad image\\n'); process.exit(3); });\nprocess.stdin.resume();\n`,
+    );
     const warning = once(process, 'warning');
     const stream = await framebuffer('png');
     const events: string[] = [];
@@ -131,7 +165,7 @@ describe('FrameBufferCommand conversion', function () {
     expect(events).to.eql(['close']);
   });
   it('should keep the image for a reader that starts after gm has exited', async function () {
-    setGm('head -c 60000 /dev/zero');
+    setGm('head -c 60000 /dev/zero', `process.stdout.end(Buffer.alloc(60000));\n`);
     const stream = await framebuffer('png');
     await soon(300);
     expect(await read(stream)).to.have.length(60000);

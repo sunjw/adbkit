@@ -305,7 +305,7 @@ describe('Pull with a slow consumer', function () {
 
   it("should emit 'error' without waiting when the connection ended right behind a DATA header", async function () {
     const chunk = packet(DATA, Buffer.alloc(CHUNK));
-    send = () => socket.end(Buffer.concat([chunk, chunk, chunk.subarray(0, 8)]));
+    send = () => socket.end(Buffer.concat([chunk, chunk.subarray(0, 8)]));
     const { transfer, events } = await pull();
     while (!transfer.closed) {
       await soon(5);

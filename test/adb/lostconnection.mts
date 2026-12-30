@@ -2,10 +2,12 @@ import net from 'net';
 import type { AddressInfo, Socket } from 'net';
 import { PassThrough, type Duplex } from 'stream';
 import { once } from 'events';
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { createRequire } from 'module';
 import { tmpdir } from 'os';
 import { delimiter, join } from 'path';
 import { expect } from 'chai';
+import Sinon from 'sinon';
 import ClientModule from '../../dist/src/adb/client.js';
 import ParserModule from '../../dist/src/adb/parser.js';
 import LineTransformModule from '../../dist/src/adb/linetransform.js';
@@ -14,6 +16,8 @@ import piped from '../../dist/src/adb/piped.js';
 const Client = ClientModule.default;
 const Parser = ParserModule.default;
 const LineTransform = LineTransformModule.default;
+const isWin = process.platform === 'win32';
+const childProcess = createRequire(import.meta.url)('child_process') as typeof import('child_process');
 
 // Real sockets, because the mock connection doesn't report socket errors.
 describe('Lost connection', function () {
@@ -22,20 +26,41 @@ describe('Lost connection', function () {
   let client: InstanceType<typeof Client>;
   let path: string | undefined;
   let dir: string;
+  let spawnStub: Sinon.SinonStub | undefined;
 
-  const setGm = (script: string) => {
-    writeFileSync(join(dir, 'gm'), `#!/bin/sh\n${script}\n`);
-    chmodSync(join(dir, 'gm'), 0o755);
+  const setGm = (shScript: string, nodeScript: string) => {
+    if (isWin) {
+      writeFileSync(join(dir, 'gm.mjs'), nodeScript);
+    } else {
+      writeFileSync(join(dir, 'gm'), `#!/bin/sh\n${shScript}\n`);
+      chmodSync(join(dir, 'gm'), 0o755);
+    }
   };
 
   before(function () {
     // Stands in for GraphicsMagick
     dir = mkdtempSync(join(tmpdir(), 'adbkit-'));
-    setGm('exec cat');
+    if (isWin) {
+      const realSpawn = childProcess.spawn;
+      spawnStub = Sinon.stub(childProcess, 'spawn').callsFake(((
+        command: string,
+        args?: readonly string[],
+        options?: import('child_process').SpawnOptions,
+      ) => {
+        const gmScript = join(dir, 'gm.mjs');
+        if (command === 'gm' && existsSync(gmScript)) {
+          return realSpawn(process.execPath, [gmScript, ...(args ?? [])], options);
+        }
+        return realSpawn(command, args as string[], options);
+      }) as typeof childProcess.spawn);
+    }
+    setGm('exec cat', 'process.stdin.pipe(process.stdout);\n');
     path = process.env.PATH;
     process.env.PATH = dir + delimiter + path;
   });
   after(function () {
+    spawnStub?.restore();
+    spawnStub = undefined;
     process.env.PATH = path;
     rmSync(dir, { recursive: true });
   });
@@ -154,7 +179,10 @@ describe('Lost connection', function () {
   }
 
   it("should pass on the whole image when gm in framebuffer('png') closes its input early", async function () {
-    setGm('exec 0<&-; head -c 1000000 /dev/zero; sleep 0.5; head -c 1000000 /dev/zero');
+    setGm(
+      'exec 0<&-; head -c 1000000 /dev/zero; sleep 0.5; head -c 1000000 /dev/zero',
+      'process.stdin.destroy();\nprocess.stdout.write(Buffer.alloc(1000000));\nsetTimeout(() => process.stdout.end(Buffer.alloc(1000000)), 500);\n',
+    );
     try {
       const stream = await client.getDevice('a').framebuffer('png');
       const events: string[] = [];
@@ -169,7 +197,7 @@ describe('Lost connection', function () {
       expect(events).to.eql(['end']);
       expect(length).to.equal(2000000);
     } finally {
-      setGm('exec cat');
+      setGm('exec cat', 'process.stdin.pipe(process.stdout);\n');
     }
   });
 
