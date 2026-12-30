@@ -425,7 +425,7 @@ describe('Sync', function () {
     });
     it('should neither emit nor warn when the consumer destroys the transfer early', async function () {
       const conn = new MockConnection();
-      Sinon.spy(conn, 'end');
+      Sinon.spy(conn, 'destroy');
       const sync = new Sync(conn);
       const emitWarning = Sinon.stub(process, 'emitWarning');
       try {
@@ -439,7 +439,7 @@ describe('Sync', function () {
         expect(transfer.destroyed).to.be.true;
         expect(errors).to.eql([]);
         expect(emitWarning).to.not.have.been.called;
-        expect(conn.end).to.have.been.called;
+        expect(conn.destroy).to.have.been.called;
       } finally {
         emitWarning.restore();
       }
@@ -553,6 +553,20 @@ describe('Sync', function () {
       socket.destroy();
       expect(await failed).to.be.an.instanceOf(Error);
       expectNoSocketListeners(socket, baseline);
+    });
+    it("should emit only one 'error' when both the write and the read fail", async function () {
+      const conn = new MockConnection();
+      const socket = new SlowSocket();
+      conn.socket = socket;
+      conn.parser = new Parser(socket);
+      const events: string[] = [];
+      const transfer = new Sync(conn).pushStream(Stream.Readable.from([Buffer.alloc(SIZE)]), '/foo', 0o644);
+      transfer.on('error', () => events.push('error'));
+      transfer.on('close', () => events.push('close'));
+      await tick();
+      socket.destroy();
+      await tick();
+      expect(events).to.eql(['error', 'close']);
     });
   });
   describe('cancel() after the transfer finished', function () {
@@ -772,11 +786,11 @@ describe('Sync', function () {
     });
     it('should end a pull transfer and its connection', function (done) {
       const conn = new MockConnection();
-      Sinon.spy(conn, 'end');
+      Sinon.spy(conn, 'destroy');
       const sync = new Sync(conn);
       const transfer = sync.pull('foo');
       transfer.on('finish', function () {
-        expect(conn.end).to.have.been.called;
+        expect(conn.destroy).to.have.been.called;
         done();
       });
       transfer.on('error', done);

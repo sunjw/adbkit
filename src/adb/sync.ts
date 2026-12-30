@@ -301,6 +301,9 @@ export default class Sync extends EventEmitter {
     // and warnUnhandled turns that into a warning.
     let failed = false;
     const fail = (err: Error) => {
+      if (failed) {
+        return;
+      }
       failed = true;
       transfer.emit('error', err);
     };
@@ -354,13 +357,9 @@ export default class Sync extends EventEmitter {
       transfer.removeListener('close', closeListener);
       return transfer.end();
     };
-    // Ends the connection and discards whatever the device still sends.
-    // Without the draining, unread data (from /dev/urandom, say) keeps the
-    // socket from ever seeing the end, and it stays open.
-    const closeConnection = () => {
-      this.connection.end();
-      this.parser.end().catch(() => undefined);
-    };
+    // Not end(): with unread data, or a device that doesn't answer, the socket
+    // would never see the other side's end, and stay open.
+    const closeConnection = () => this.connection.destroy();
     // A loop rather than a recursive promise chain, so memory doesn't grow
     // with the number of DATA chunks in the transfer.
     const readLoop = async (): Promise<void> => {
@@ -370,6 +369,9 @@ export default class Sync extends EventEmitter {
           case Protocol.DATA: {
             const lengthData = await this.parser.readBytes(4, signal);
             const length = lengthData.readUInt32LE(0);
+            // Before the data and not after it, so that the end of the file
+            // or an error right behind the last data isn't held up.
+            await this.parser.waitForDrain(transfer, signal);
             await this.parser.readByteFlow(length, transfer, signal);
             break;
           }
@@ -409,6 +411,7 @@ export default class Sync extends EventEmitter {
           return;
         }
         transfer.removeListener('cancel', cancelListener);
+        closeConnection();
         // Like a failed Node stream: 'error', then 'close', and no 'end'.
         // Emitting instead of destroy(err) keeps an error nobody listens
         // for a warning (via warnUnhandled) rather than a crash.

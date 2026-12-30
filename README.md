@@ -452,7 +452,7 @@ await device.removeForward(`tcp:${port}`);
 
 #### device.framebuffer([format])
 
-Fetches the current **raw** framebuffer (i.e. what is visible on the screen) from the device, and optionally converts it into something more usable by using [GraphicsMagick][graphicsmagick]'s `gm` command, which must be available in `$PATH` if conversion is desired. Note that we don't bother supporting really old framebuffer formats such as RGB_565. If for some mysterious reason you happen to run into a `>=2.3` device that uses RGB_565, let us know.
+Fetches the current **raw** framebuffer (i.e. what is visible on the screen) from the device, and optionally converts it into something more usable by using [GraphicsMagick][graphicsmagick]'s `gm` command, which must be available in `$PATH` if conversion is desired. If `gm` can't be started, the call fails, and if the conversion fails, the stream emits `'error'` and no `'end'`. Note that we don't bother supporting really old framebuffer formats such as RGB_565. If for some mysterious reason you happen to run into a `>=2.3` device that uses RGB_565, let us know.
 
 Note that high-resolution devices can have quite massive framebuffers. For example, a device with a resolution of 1920x1080 and 32 bit colors would have a roughly 8MB (`1920*1080*4` byte) RGBA framebuffer. Empirical tests point to about 5MB/s bandwidth limit for the ADB USB connection, which means that it can take ~1.6 seconds for the raw data to arrive, or even more if the USB connection is already congested. Using a conversion will further slow down completion.
 
@@ -700,7 +700,7 @@ For more information, check out the [adbkit-logcat][adbkit-logcat] documentation
     -   **clear** When `true`, clears logcat before opening the reader. Not set by default.
 -   **callback(err, logcat)** Optional. Use this or the returned `Promise`.
     -   **err** `null` when successful, `Error` otherwise.
-    -   **logcat** The Logcat client. Please see the [adbkit-logcat][adbkit-logcat] documentation for details.
+    -   **logcat** The Logcat client. Please see the [adbkit-logcat][adbkit-logcat] documentation for details. Call `logcat.end()` when you wish to stop; it also closes the connection. If the connection fails, `logcat` emits `error` and then `end`. Without an `error` listener on `logcat`, the client emits the `error` instead.
 -   Returns: `Promise`
 -   Resolves with: `logcat` (see callback)
 
@@ -752,11 +752,13 @@ Opens a direct TCP connection to a port on the device, without any port forwardi
 -   Returns: `Promise`
 -   Resolves with: `conn` (see callback)
 
-#### device.pull(path)
+#### device.pull(path[, options])
 
 A convenience shortcut for `sync.pull()`, mainly for one-off use cases. The connection cannot be reused, resulting in poorer performance over multiple calls. However, the Sync client will be closed automatically for you, so that's one less thing to worry about.
 
 -   **path** See `sync.pull()` for details.
+-   **options** Optional. The following options are supported:
+    -   **signal** An [`AbortSignal`][node-abortsignal] that aborts the pull. Before the promise resolves, it rejects with `signal.reason` and the connection is closed; an already aborted signal rejects without connecting. After the promise resolves, the abort destroys `transfer` with `signal.reason`: it emits `'error'`, then `'close'`, and the connection is closed. `AbortSignal.timeout(ms)` therefore limits the whole pull, not only opening it.
 -   **callback(err, transfer)** Optional. Use this or the returned `Promise`.
     -   **err** `null` when successful, `Error` otherwise.
     -   **transfer** A `PullTransfer` instance (see below)
@@ -1005,10 +1007,12 @@ A convenience shortcut for `sync.stat()`, mainly for one-off use cases. The conn
 -   Returns: `Promise`
 -   Resolves with: See `sync.stat()` for details.
 
-#### device.syncService()
+#### device.syncService([options])
 
 Establishes a new Sync connection that can be used to push and pull files. This method provides the most freedom and the best performance for repeated use, but can be a bit cumbersome to use. For simple use cases, consider using `device.stat()`, `device.push()` and `device.pull()`.
 
+-   **options** Optional. The following options are supported:
+    -   **signal** An [`AbortSignal`][node-abortsignal] that gives up on opening the connection, for example when ADB doesn't answer. The promise then rejects with `signal.reason` and the connection is closed. It has no effect once the promise has resolved; use `sync.end()` then.
 -   **callback(err, sync)** Optional. Use this or the returned `Promise`.
     -   **err** `null` when successful, `Error` otherwise.
     -   **sync** The Sync client. See below for details. Call `sync.end()` when done.
@@ -1202,6 +1206,8 @@ Cancels the transfer by ending both the stream that is being pushed and the sync
 ### PullTransfer
 
 `PullTransfer` is a [`Stream`][node-stream]. To save it to a file, use [`stream.pipeline()`][node-stream] with [`fs.createWriteStream()`][node-fs], as in the example above. `pipeline()` reports a failed pull and closes the file; `transfer.pipe()` does neither.
+
+The file is read from the device only as fast as you read the transfer, so `progress` stops while nobody reads it. If you don't need the data, call `transfer.resume()`.
 
 List of events:
 

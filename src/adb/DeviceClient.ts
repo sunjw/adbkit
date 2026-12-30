@@ -3,6 +3,7 @@ import Logcat from '@devicefarmer/adbkit-logcat';
 import Connection from './connection';
 import Sync from './sync';
 import Parser from './parser';
+import { onSocketError } from './piped';
 import ProcStat from './proc/stat';
 
 import { HostTransportCommand } from './command/host';
@@ -93,6 +94,26 @@ export interface ShellOptions {
    * the output stream is destroyed with `signal.reason`: it emits `'error'`
    * and then `'close'`, and closing the connection stops the command on the
    * device. An already aborted signal rejects without connecting.
+   */
+  signal?: AbortSignal;
+}
+
+export interface SyncServiceOptions {
+  /**
+   * Gives up on opening the Sync connection: the returned promise rejects with
+   * `signal.reason` and the connection is closed. An already aborted signal
+   * rejects without connecting. Has no effect once the promise has resolved.
+   */
+  signal?: AbortSignal;
+}
+
+export interface PullOptions {
+  /**
+   * Aborts the pull. Before `pull()` resolves, the returned promise rejects
+   * with `signal.reason` and the connection is closed. Afterwards, the
+   * transfer is destroyed with `signal.reason`: it emits `'error'` and then
+   * `'close'`, and the connection is closed. An already aborted signal rejects
+   * without connecting.
    */
   signal?: AbortSignal;
 }
@@ -472,7 +493,7 @@ export default class DeviceClient {
   }
 
   /**
-   * Fetches the current **raw** framebuffer (i.e. what is visible on the screen) from the device, and optionally converts it into something more usable by using [GraphicsMagick][graphicsmagick]'s `gm` command, which must be available in `$PATH` if conversion is desired. Note that we don't bother supporting really old framebuffer formats such as RGB_565. If for some mysterious reason you happen to run into a `>=2.3` device that uses RGB_565, let us know.
+   * Fetches the current **raw** framebuffer (i.e. what is visible on the screen) from the device, and optionally converts it into something more usable by using [GraphicsMagick][graphicsmagick]'s `gm` command, which must be available in `$PATH` if conversion is desired. If `gm` can't be started, the call fails, and if the conversion fails, the stream emits `'error'` and no `'end'`. Note that we don't bother supporting really old framebuffer formats such as RGB_565. If for some mysterious reason you happen to run into a `>=2.3` device that uses RGB_565, let us know.
    *
    * Note that high-resolution devices can have quite massive framebuffers. For example, a device with a resolution of 1920x1080 and 32 bit colors would have a roughly 8MB (`1920*1080*4` byte) RGBA framebuffer. Empirical tests point to about 5MB/s bandwidth limit for the ADB USB connection, which means that it can take ~1.6 seconds for the raw data to arrive, or even more if the USB connection is already congested. Using a conversion will further slow down completion.
    *
@@ -576,9 +597,20 @@ export default class DeviceClient {
    * @returns The Logcat client. Please see the [adbkit-logcat][adbkit-logcat] documentation for details.
    */
   public openLogcat(options: { clear?: boolean } = {}): Promise<Logcat> {
-    return this.transport()
-      .then((transport) => new LogcatCommand(transport).execute(options))
-      .then((stream) => Logcat.readStream(stream, { fixLineFeeds: false }));
+    return this.transport().then((transport) =>
+      new LogcatCommand(transport).execute(options).then((stream) => {
+        const reader = Logcat.readStream(stream, { fixLineFeeds: false });
+        // The reader itself always listens to the stream's errors, so look at
+        // the reader's own listeners.
+        onSocketError(transport.parser.raw(), reader, (err) => {
+          stream.end();
+          if (err) {
+            reader.emit('error', err);
+          }
+        });
+        return reader;
+      }),
+    );
   }
 
   /**
@@ -727,10 +759,15 @@ export default class DeviceClient {
   /**
    * Establishes a new Sync connection that can be used to push and pull files. This method provides the most freedom and the best performance for repeated use, but can be a bit cumbersome to use. For simple use cases, consider using `device.stat()`, `device.push()` and `device.pull()`.
    *
+   * @param options Optional. `signal` gives up on opening the connection, for example when ADB doesn't answer: the promise rejects with `signal.reason` and the connection is closed. It has no effect once the promise has resolved.
    * @returns The Sync client. See below for details. Call `sync.end()` when done.
    */
-  public syncService(): Promise<Sync> {
-    return this.transport().then((transport) => new SyncCommand(transport).execute());
+  public syncService(options: SyncServiceOptions = {}): Promise<Sync> {
+    return abortable(
+      options?.signal,
+      () => this.connection(),
+      (conn) => this.selectTransport(conn).then(() => new SyncCommand(conn).execute()),
+    );
   }
 
   /**
@@ -761,12 +798,20 @@ export default class DeviceClient {
    * A convenience shortcut for `sync.pull()`, mainly for one-off use cases. The connection cannot be reused, resulting in poorer performance over multiple calls. However, the Sync client will be closed automatically for you, so that's one less thing to worry about.
    *
    * @param path See `sync.pull()` for details.
+   * @param options Optional. `signal` aborts the pull. Before the promise resolves, it rejects with `signal.reason` and the connection is closed. After it resolves, the transfer is destroyed with `signal.reason` (it emits `'error'`, then `'close'`), which also closes the connection.
    *
    * @returns A `PullTransfer` instance.
    */
-  public pull(path: string): Promise<PullTransfer> {
-    // 'close' follows both 'end' and 'error'.
-    return this.syncService().then((sync) => sync.pull(path).on('close', () => sync.end()));
+  public pull(path: string, options: PullOptions = {}): Promise<PullTransfer> {
+    const signal = options?.signal;
+    return this.syncService({ signal }).then((sync) => {
+      // 'close' follows both 'end' and 'error'.
+      const transfer = sync.pull(path).on('close', () => sync.end());
+      if (signal) {
+        destroyOnAbort(signal, transfer);
+      }
+      return transfer;
+    });
   }
 
   /**

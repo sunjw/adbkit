@@ -208,6 +208,41 @@ describe('Parser', function () {
       stream.end();
     });
   });
+  describe('with a stream that was just destroyed', function () {
+    // Its 'error' comes later, and is an uncaught exception without a listener.
+    for (const [name, destroy] of [
+      ['at once', undefined],
+      ['after a while', (err: Error, callback: (err: Error) => void) => setTimeout(callback, 20, err)],
+    ] as const) {
+      for (const method of ['readAll', 'end'] as const) {
+        it(`${method}() should reject with its error when it closes ${name}`, async function () {
+          const stream = new Stream.PassThrough({ destroy });
+          const reason = new Error('gone');
+          stream.destroy(reason);
+          const err = await new Parser(stream)[method]().then(
+            () => undefined,
+            (e) => e,
+          );
+          expect(err).to.equal(reason);
+          await new Promise((resolve) => setTimeout(resolve, 40));
+        });
+      }
+    }
+    it('readAll() should reject when the stream fails while it is read', async function () {
+      const reason = new Error('gone');
+      const stream = new Stream.Duplex({
+        read() {
+          this.destroy(reason);
+        },
+      });
+      const err = await new Parser(stream).readAll().then(
+        () => undefined,
+        (e) => e,
+      );
+      expect(err).to.equal(reason);
+      await new Promise((resolve) => setTimeout(resolve, 40));
+    });
+  });
   describe('readValue()', function () {
     it('should return a native Promise that parser.cancel() rejects', function () {
       const stream = new Stream.PassThrough();
@@ -233,6 +268,20 @@ describe('Parser', function () {
       });
       stream.write('0004001f');
     });
+    for (const length of ['zzzz', '12zz', '-001', '0x10']) {
+      it(`should reject the malformed length '${length}' and destroy the stream`, async function () {
+        const stream = new Stream.PassThrough();
+        const value = new Parser(stream).readValue();
+        stream.write(`${length}abcd`);
+        const err = await value.then(
+          () => undefined,
+          (e) => e,
+        );
+        expect(err).to.be.an.instanceOf(Parser.UnexpectedDataError);
+        expect(err.unexpected).to.equal(length);
+        expect(stream.destroyed).to.be.true;
+      });
+    }
     it('should return an empty value', function (done) {
       const stream = new Stream.PassThrough();
       const parser = new Parser(stream);
@@ -423,6 +472,56 @@ describe('Parser', function () {
         // done();
       });
       return raw.write('foo');
+    });
+  });
+  describe('reads after the stream was destroyed', function () {
+    it('should leave no listeners behind while the stream still closes', function () {
+      const stream = new Stream.PassThrough({
+        destroy: (err, callback) => {
+          setTimeout(() => callback(err), 10);
+        },
+      });
+      const closed = new Promise((resolve) => {
+        stream.on('error', resolve);
+      });
+      const parser = new Parser(stream);
+      const before = stream.listenerCount('close');
+      stream.write('a line longer than ten bytes\n');
+      stream.destroy(new Error('gone'));
+      return parser.readLine().then((line) => {
+        expect(line.toString()).to.equal('a line longer than ten bytes');
+        expect(stream.listenerCount('close')).to.equal(before);
+        return closed;
+      });
+    });
+  });
+  describe('reads whose stream is destroyed meanwhile', function () {
+    for (const [name, reason, message] of [
+      ['without an error', undefined, 'Connection closed'],
+      ['with an error', new Error('gone'), 'gone'],
+    ] as const) {
+      it(`should reject when it is destroyed ${name}`, async function () {
+        const stream = new Stream.PassThrough();
+        const parser = new Parser(stream);
+        const reads = [parser.readAll(), parser.readBytes(4), parser.readLine()].map((read) =>
+          read.then(
+            () => 'resolved',
+            (err) => err.message,
+          ),
+        );
+        await new Promise(setImmediate);
+        stream.destroy(reason);
+        expect(await Promise.all(reads)).to.eql([message, message, message]);
+        expect(stream.listenerCount('close')).to.equal(0);
+      });
+    }
+    it('should settle a pending end()', async function () {
+      const stream = new Stream.Duplex({ read: () => undefined, write: (chunk, encoding, done) => done() });
+      const ending = new Parser(stream).end();
+      await new Promise(setImmediate);
+      stream.destroy();
+      expect(await ending).to.equal(true);
+      expect(stream.listenerCount('close')).to.equal(0);
     });
   });
   describe('unexpected(data, expected)', function () {
