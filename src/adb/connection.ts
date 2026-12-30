@@ -25,7 +25,6 @@ export default class Connection extends EventEmitter {
 
   public connect(): Promise<Connection> {
     this.socket = Net.connect(this.options);
-    this.socket.setNoDelay(true);
     this.parser = new Parser(this.socket);
     this.socket.on('connect', () => this.emit('connect'));
     this.socket.on('end', () => this.emit('end'));
@@ -60,9 +59,11 @@ export default class Connection extends EventEmitter {
         }
       })
       .then(() => {
-        // Emit unhandled error events, so that they can be handled on the client.
-        // Without this, they would just crash node unavoidably.
         if (this.socket) {
+          // Call after connecting so Windows Node keeps socket.remoteAddress with custom lookup.
+          this.socket.setNoDelay(true);
+          // Emit unhandled error events, so that they can be handled on the client.
+          // Without this, they would just crash node unavoidably.
           this.socket.on('error', (err) => {
             if (this.socket && this.socket.listenerCount('error') === 1) {
               this.emit('error', err);
